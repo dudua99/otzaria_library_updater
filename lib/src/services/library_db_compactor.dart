@@ -77,8 +77,10 @@ class LibraryDbCompactor {
   static String tempPathFor(String dbPath) => '$dbPath.compact-tmp';
 
   /// קובץ צד עם הגודל הצפוף המשוער של [dbPath] (בתים, טקסט). בזכותו המדידה
-  /// היקרה (קריאת דפי האינדקסים) רצה רק כשהקובץ גדל מעליו ב-
-  /// [minWasteFraction]; בלעדיו (ריצה ראשונה) מודדים פעם אחת.
+  /// היקרה (קריאת דפי האינדקסים) רצה רק כשהגידול מעליו ועוד הדפים הפנויים
+  /// (PRAGMA זול) מגיעים לסף; בלעדיו (ריצה ראשונה) מודדים פעם אחת. הדפים
+  /// הפנויים נספרים כי patch שמוחק תוכן משאיר בזבוז בלי שהקובץ גדל
+  /// (v42→v43 האמיתי: ‎-200 MB תוכן, 239 MB דפים פנויים).
   static String baselinePathFor(String dbPath) => '$dbPath.compact-baseline';
 
   /// דפים פנויים + בתים ריקים בדפי האינדקסים (קריאה בלבד: קורא את דפי
@@ -112,10 +114,7 @@ class LibraryDbCompactor {
   /// שצריך לסגור את חיבוריו לפני הדחיסה, כדי לא לסגור אותם לחינם.
   bool isWasteful(String dbPath) {
     final size = File(dbPath).lengthSync();
-    final baseline = _readBaseline(dbPath);
-    if (baseline != null && size < baseline * (1 + minWasteFraction)) {
-      return false;
-    }
+    if (_belowBaseline(dbPath, size)) return false;
     final waste = measureWasteBytes(dbPath);
     if (waste < minWasteBytes || waste < size * minWasteFraction) {
       _writeBaseline(dbPath, size - waste);
@@ -148,10 +147,7 @@ class LibraryDbCompactor {
       }
     }
 
-    final baseline = _readBaseline(dbPath);
-    if (baseline != null && before < baseline * (1 + minWasteFraction)) {
-      return skipped(0, 'below baseline');
-    }
+    if (_belowBaseline(dbPath, before)) return skipped(0, 'below baseline');
 
     final db = sqlite3.sqlite3.open(dbPath, mode: sqlite3.OpenMode.readOnly);
     int waste;
@@ -200,6 +196,27 @@ class LibraryDbCompactor {
       wasteBytes: waste,
       compacted: true,
     );
+  }
+
+  /// true כשה-baseline מראה שאין טעם למדוד: הגידול מעליו ועוד הדפים הפנויים
+  /// מתחת לסף.
+  bool _belowBaseline(String dbPath, int size) {
+    final baseline = _readBaseline(dbPath);
+    if (baseline == null) return false;
+    final db = sqlite3.sqlite3.open(dbPath, mode: sqlite3.OpenMode.readOnly);
+    final int freeBytes;
+    try {
+      final pageSize =
+          db.select('PRAGMA page_size').single.values.single as int;
+      freeBytes =
+          pageSize *
+          (db.select('PRAGMA freelist_count').single.values.single as int);
+    } finally {
+      db.close();
+    }
+    final grown = size > baseline ? size - baseline : 0;
+    final bound = grown + freeBytes;
+    return bound < minWasteBytes || bound < size * minWasteFraction;
   }
 
   static int? _readBaseline(String dbPath) {

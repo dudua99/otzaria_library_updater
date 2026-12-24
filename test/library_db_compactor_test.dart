@@ -129,39 +129,66 @@ void main() {
     );
   });
 
+  void buildTight(String path) {
+    final db = sqlite3.open(path);
+    db.execute('PRAGMA page_size = 4096');
+    db.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)');
+    db.execute(
+      'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c '
+      'WHERE i < 50000) INSERT INTO t SELECT i, (i * 7919) % 100003 FROM c',
+    );
+    db.execute('CREATE INDEX idx_t_v ON t(v)');
+    db.close();
+  }
+
+  void writeBaseline(int bytes) => File(
+    LibraryDbCompactor.baselinePathFor(dbPath),
+  ).writeAsStringSync('$bytes');
+
+  int readBaseline() => int.parse(
+    File(LibraryDbCompactor.baselinePathFor(dbPath)).readAsStringSync(),
+  );
+
   test('the baseline skips the measurement until the file grows past it', () {
-    _buildSwollen(dbPath);
+    buildTight(dbPath);
     final size = File(dbPath).lengthSync();
     final compactor = LibraryDbCompactor(
       freeBytesFor: plenty,
       minWasteBytes: 1,
     );
-    // baseline קרוב לגודל הנוכחי: לא מודדים ולא דוחסים.
-    File(
-      LibraryDbCompactor.baselinePathFor(dbPath),
-    ).writeAsStringSync('${size - 1}');
+    // לא גדל מעל ה-baseline ואין דפים פנויים: לא מודדים ולא דוחסים.
+    writeBaseline(size - 1);
     expect(compactor.isWasteful(dbPath), isFalse);
     final skipped = compactor.compactIfNeeded(dbPath);
-    expect(skipped.compacted, isFalse);
     expect(skipped.skippedReason, 'below baseline');
-    expect(File(dbPath).lengthSync(), size);
+    expect(readBaseline(), size - 1, reason: 'not measured, not rewritten');
 
-    // הקובץ גדל ב-6% ויותר מעל ה-baseline: מודדים, ויש מה לדחוס.
-    File(
-      LibraryDbCompactor.baselinePathFor(dbPath),
-    ).writeAsStringSync('${size ~/ 2}');
-    expect(compactor.isWasteful(dbPath), isTrue);
-    expect(compactor.compactIfNeeded(dbPath).compacted, isTrue);
+    // גדל ב-6% ויותר מעליו: מודדים; הקובץ צפוף, אז ה-baseline מתעדכן.
+    writeBaseline(size ~/ 2);
+    expect(compactor.isWasteful(dbPath), isFalse);
+    expect(readBaseline(), greaterThan(size ~/ 2));
+    expect(readBaseline(), lessThanOrEqualTo(size));
 
     // baseline פגום = אין baseline: מודדים.
+    writeBaseline(0);
     File(LibraryDbCompactor.baselinePathFor(dbPath)).writeAsStringSync('x');
     expect(compactor.isWasteful(dbPath), isFalse);
-    expect(
-      int.parse(
-        File(LibraryDbCompactor.baselinePathFor(dbPath)).readAsStringSync(),
-      ),
-      lessThanOrEqualTo(File(dbPath).lengthSync()),
+    expect(readBaseline(), lessThanOrEqualTo(size));
+  });
+
+  test('free pages pass the baseline even when the file did not grow', () {
+    // patch שמוחק תוכן (v42→v43 האמיתי): בזבוז בלי גידול של הקובץ.
+    _buildSwollen(dbPath);
+    final size = File(dbPath).lengthSync();
+    writeBaseline(size);
+    final compactor = LibraryDbCompactor(
+      freeBytesFor: plenty,
+      minWasteBytes: 1,
     );
+    expect(compactor.isWasteful(dbPath), isTrue);
+    final result = compactor.compactIfNeeded(dbPath);
+    expect(result.compacted, isTrue, reason: '$result');
+    expect(readBaseline(), result.bytesAfter);
   });
 
   test('a tight DB (index built after the data) is left alone', () {
